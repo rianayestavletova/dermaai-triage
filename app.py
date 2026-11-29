@@ -138,7 +138,104 @@ TEXTS = {
 
 lang = st.selectbox("Language / Тіл / Язык", ["Русский", "Қазақша", "English"])
 T = TEXTS[lang]
+SKIN_CATEGORIES: dict[str, dict[str, str]] = {
+    "melanoma": {
+        "ru": "Меланома",
+        "kk": "Меланома",
+        "en": "Melanoma",
+    },
+    "nevus": {
+        "ru": "Невус (родинка)",
+        "kk": "Невус (мең)",
+        "en": "Nevus (mole)",
+    },
+    "bcc": {
+        "ru": "Базальноклеточная карцинома",
+        "kk": "Базальды жасушалы карцинома",
+        "en": "Basal cell carcinoma",
+    },
+    "scc": {
+        "ru": "Плоскоклеточное образование / кератоз",
+        "kk": "Жалпақ жасушалы түзіліс / кератоз",
+        "en": "Squamous lesion / keratosis",
+    },
+    "bkl": {
+        "ru": "Доброкачественный кератоз / пигментное пятно",
+        "kk": "Қатерсіз кератоз / пигментті дақ",
+        "en": "Benign keratosis / pigmented spot",
+    },
+    "vascular": {
+        "ru": "Сосудистое образование (например, гемангиома)",
+        "kk": "Тамырлық түзіліс (мысалы, гемангиома)",
+        "en": "Vascular lesion (e.g., hemangioma)",
+    },
+    "dermatofibroma": {
+        "ru": "Дерматофиброма (плотный доброкачественный узелок)",
+        "kk": "Дерматофиброма (тығыз қатерсіз түйін)",
+        "en": "Dermatofibroma",
+    },
+    "other_uncertain": {
+        "ru": "Другое или редкое образование / недостаточно уверенности",
+        "kk": "Басқа немесе сирек түзіліс / сенімділік жеткіліксіз",
+        "en": "Other or rare lesion / low confidence",
+    },
+}
 
+_TEMPLATES: dict[str, dict[str, str]] = {
+    "ru": {
+        "uncertain": (
+            "Уверенность модели низкая ({top_pct}%) — возможно другое/редкое образование "
+            "или мешает фон/свет. Вероятности: {top_3}. Рекомендуется очный осмотр врача."
+        ),
+        "confident": "Ведущий паттерн: {top_name} ({top_pct}%). Вероятности: {top_3}.",
+    },
+    "kk": {
+        "uncertain": (
+            "Үлгінің сенімділігі төмен ({top_pct}%) — сирек/басқа түзіліс болуы мүмкін. "
+            "Ықтималдықтар: {top_3}. Дәрігердің күндізгі/арнайы тексеруі қажет."
+        ),
+        "confident": "Басым паттерн: {top_name} ({top_pct}%). Ықтималдықтар: {top_3}.",
+    },
+    "en": {
+        "uncertain": (
+            "Low model confidence ({top_pct}%) — may be another/rare lesion. "
+            "Probabilities: {top_3}. In-person specialist exam recommended."
+        ),
+        "confident": "Top pattern: {top_name} ({top_pct}%). Probabilities: {top_3}.",
+    },
+}
+
+
+def _get_category_label(key: str, lang: str) -> str:
+    """Возвращает название категории на выбранном языке."""
+    entry = SKIN_CATEGORIES.get(key, SKIN_CATEGORIES["other_uncertain"])
+    return entry.get(lang, entry["ru"])
+
+
+def format_triage_result(
+    probs_by_key: dict[str, float],
+    lang: str = "ru",
+    confidence_threshold: float = 0.55,
+) -> str:
+    """Формирует текстовое описание результатов классификации образования."""
+    if not probs_by_key:
+        return ""
+
+    locale = lang if lang in _TEMPLATES else "ru"
+    ranked = sorted(probs_by_key.items(), key=lambda item: item[1], reverse=True)
+    top_key, top_prob = ranked[0]
+
+    top_3 = ", ".join(
+        f"{_get_category_label(key, locale)}: {prob * 100:.1f}%"
+        for key, prob in ranked[:3]
+    )
+    template_key = "uncertain" if top_prob < confidence_threshold else "confident"
+
+    return _TEMPLATES[locale][template_key].format(
+        top_name=_get_category_label(top_key, locale),
+        top_pct=f"{top_prob * 100:.1f}",
+        top_3=top_3,
+    )
 
 class SkinMultimodalNet(nn.Module):
     def __init__(self, num_clinical=6):
@@ -230,7 +327,179 @@ def remove_hair_dullrazor(img_rgb):
     _, hair_mask = cv2.threshold(blackhat, 16, 255, cv2.THRESH_BINARY)
     hair_mask = cv2.dilate(hair_mask, np.ones((2, 2), np.uint8), iterations=1)
     return cv2.inpaint(img_rgb, hair_mask, inpaintRadius=3, flags=cv2.INPAINT_TELEA)
+import cv2
+import numpy as np
+import torch
+import torch.nn as nn
 
+
+def _get_skin_mask(img_rgb: np.ndarray) -> np.ndarray:
+    """Строит маску кожи по пространствам YCrCb и HSV с морфологической очисткой."""
+    ycrcb = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2YCrCb)
+    _, cr, cb = cv2.split(ycrcb)
+
+    hsv = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2HSV)
+    _, s, v = cv2.split(hsv)
+
+    mask = (
+        (cr >= 133) & (cr <= 178)
+        & (cb >= 77) & (cb <= 132)
+        & (s >= 20) & (s <= 180)
+        & (v >= 40)
+    ).astype(np.uint8) * 255
+
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel, iterations=2)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel, iterations=1)
+    return mask
+
+
+def _mask_reference_box(
+    skin_mask: np.ndarray,
+    ref_bbox: tuple[int, int, int, int] | None,
+) -> np.ndarray:
+    """Обнуляет маску кожи в области эталона с защитным отступом."""
+    if ref_bbox is None:
+        return skin_mask
+
+    h, w = skin_mask.shape
+    rx1, ry1, rx2, ry2 = ref_bbox
+    pad_x = max(10, int((rx2 - rx1) * 0.25))
+    pad_y = max(10, int((ry2 - ry1) * 0.25))
+
+    bx1 = max(0, rx1 - pad_x)
+    by1 = max(0, ry1 - pad_y)
+    bx2 = min(w, rx2 + pad_x)
+    by2 = min(h, ry2 + pad_y)
+
+    result = skin_mask.copy()
+    result[by1:by2, bx1:bx2] = 0
+    return result
+
+
+def _compute_darkness_map(img_rgb: np.ndarray, skin_mask: np.ndarray) -> np.ndarray:
+    """Выделяет тёмные участки относительно локального фона внутри маски кожи."""
+    gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+
+    bg_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
+    local_bg = cv2.morphologyEx(blur, cv2.MORPH_CLOSE, bg_kernel)
+    darkness = cv2.subtract(local_bg, blur)
+
+    return cv2.bitwise_and(darkness, darkness, mask=skin_mask)
+
+
+def _select_best_lesion_box(
+    darkness_skin: np.ndarray,
+    img_shape: tuple[int, int],
+) -> tuple[int, int, int, int] | None:
+    """Находит наиболее вероятный bbox образования среди кандидатов на маске кожи."""
+    h, w = img_shape
+    img_area = float(h * w)
+
+    _, cand_mask = cv2.threshold(darkness_skin, 18, 255, cv2.THRESH_BINARY)
+    open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+
+    cand_mask = cv2.morphologyEx(cand_mask, cv2.MORPH_OPEN, open_kernel, iterations=1)
+    cand_mask = cv2.morphologyEx(cand_mask, cv2.MORPH_CLOSE, close_kernel, iterations=2)
+
+    contours, _ = cv2.findContours(cand_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    best_score = -1.0
+    best_box: tuple[int, int, int, int] | None = None
+
+    min_area = max(25.0, img_area * 0.00015)
+    max_area = img_area * 0.12
+
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if area < min_area or area > max_area:
+            continue
+
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        aspect = max(bw, bh) / max(1.0, float(min(bw, bh)))
+        if aspect > 4.0:
+            continue
+
+        cx = x + bw / 2.0
+        cy = y + bh / 2.0
+        dist_center = np.hypot((cx - w / 2.0) / w, (cy - h / 2.0) / h)
+        mean_dark = float(np.mean(darkness_skin[y : y + bh, x : x + bw]))
+
+        score = (mean_dark * 1.5) + np.sqrt(area) * 2.0 - dist_center * 25.0
+        if score > best_score:
+            best_score = score
+            best_box = (x, y, x + bw, y + bh)
+
+    return best_box
+
+
+def find_lesion_crop(
+    img_rgb: np.ndarray,
+    ref_bbox: tuple[int, int, int, int] | None = None,
+    crop_scale: float = 3.5,
+    min_crop_px: int = 128,
+) -> tuple[np.ndarray, tuple[int, int, int, int], tuple[int, int, int, int] | None]:
+    """
+    Находит образование на маске кожи вне эталона и возвращает квадратный кроп.
+
+    Returns:
+        crop_rgb: вырезанный фрагмент изображения
+        crop_box: (x1, y1, x2, y2) в координатах img_rgb
+        lesion_box: (lx1, ly1, lx2, ly2) найденного образования или None при fallback
+    """
+    h, w, _ = img_rgb.shape
+    skin_mask = _mask_reference_box(_get_skin_mask(img_rgb), ref_bbox)
+    darkness_skin = _compute_darkness_map(img_rgb, skin_mask)
+    lesion_box = _select_best_lesion_box(darkness_skin, (h, w))
+
+    if lesion_box is None:
+        ys, xs = np.where(skin_mask > 0)
+        if len(xs) > 0:
+            cx, cy = float(np.mean(xs)), float(np.mean(ys))
+        else:
+            cx, cy = w / 2.0, h / 2.0
+        side = int(np.clip(min(h, w) * 0.45, min_crop_px, min(h, w)))
+    else:
+        lx1, ly1, lx2, ly2 = lesion_box
+        cx = (lx1 + lx2) / 2.0
+        cy = (ly1 + ly2) / 2.0
+        obj_size = max(lx2 - lx1, ly2 - ly1)
+        side = int(np.clip(max(min_crop_px, obj_size * crop_scale), 1, min(h, w)))
+
+    half = side // 2
+    x1 = int(np.clip(cx - half, 0, max(0, w - side)))
+    y1 = int(np.clip(cy - half, 0, max(0, h - side)))
+    x2 = min(w, x1 + side)
+    y2 = min(h, y1 + side)
+
+    crop_rgb = img_rgb[y1:y2, x1:x2].copy()
+    return crop_rgb, (x1, y1, x2, y2), lesion_box
+
+
+def _find_target_conv_layer(backbone: nn.Module) -> nn.Module:
+    """
+    Подбирает детальный свёрточный слой в EfficientNet-B0 (timm) для Grad-CAM,
+    чтобы карта активаций меньше размывалась.
+    """
+    blocks = getattr(backbone, "blocks", None)
+    if blocks is not None and len(blocks) > 0:
+        last_stage = blocks[-1]
+        if len(last_stage) > 0:
+            last_block = last_stage[-1]
+            for attr in ("conv_pwl", "conv_pw", "conv"):
+                layer = getattr(last_block, attr, None)
+                if isinstance(layer, nn.Conv2d):
+                    return layer
+            return last_block
+
+    conv_layers = [m for m in backbone.modules() if isinstance(m, nn.Conv2d)]
+    if not conv_layers:
+        raise ValueError("В backbone не найден ни один слой nn.Conv2d.")
+    return conv_layers[-1]
 
 def detect_reference_and_measure_mm(img_rgb):
     annotated = img_rgb.copy()
